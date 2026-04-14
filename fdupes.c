@@ -66,6 +66,7 @@ char *program_name;
 
 long long minsize = -1;
 long long maxsize = -1;
+int sample_points = 5;
 
 #ifndef NO_SQLITE
 sqlite3 *db;
@@ -514,7 +515,62 @@ md5_byte_t *getcrcsignature(char *filename, off_t fsize)
 
 md5_byte_t *getcrcpartialsignature(char *filename, off_t fsize)
 {
-  return getcrcsignatureuntil(filename, fsize, PARTIAL_MD5_SIZE);
+  md5_state_t state;
+  md5_byte_t *digest;
+  static md5_byte_t chunk[CHUNK_SIZE];
+  FILE *file;
+  size_t n;
+  int i;
+
+  digest = (md5_byte_t*) malloc(MD5_DIGEST_LENGTH * sizeof(md5_byte_t));
+  if (digest == NULL) {
+    errormsg("out of memory\n");
+    exit(1);
+  }
+
+  file = fopen(filename, "rb");
+  if (file == NULL) {
+    errormsg("error opening file %s\n", filename);
+    free(digest);
+    return NULL;
+  }
+
+  md5_init(&state);
+
+  /* Small files: hash entire content sequentially */
+  if (fsize <= (off_t)PARTIAL_MD5_SIZE * sample_points) {
+    while ((n = fread(chunk, 1, CHUNK_SIZE, file)) > 0)
+      md5_append(&state, chunk, n);
+  } else {
+    /* Sample N evenly-spaced, page-aligned points across the file.
+       Last sample is aligned to read through the end of the file. */
+    for (i = 0; i < sample_points; i++) {
+      off_t offset;
+
+      if (i == sample_points - 1) {
+        /* Last sample: align to page boundary before EOF, read through end */
+        offset = fsize - (fsize % PARTIAL_MD5_SIZE) - PARTIAL_MD5_SIZE;
+        if (offset < 0) offset = 0;
+      } else {
+        /* Evenly spaced, rounded down to PARTIAL_MD5_SIZE alignment */
+        offset = (off_t)i * (fsize - PARTIAL_MD5_SIZE) / (sample_points - 1);
+        offset -= offset % PARTIAL_MD5_SIZE;
+      }
+
+      if (fseeko(file, offset, SEEK_SET) != 0)
+        continue;
+      n = fread(chunk, 1,
+        (i == sample_points - 1) ? PARTIAL_MD5_SIZE * 2 : PARTIAL_MD5_SIZE,
+        file);
+      if (n > 0)
+        md5_append(&state, chunk, n);
+    }
+  }
+
+  fclose(file);
+  md5_finish(&state, digest);
+
+  return digest;
 }
 
 int md5cmp(const md5_byte_t *a, const md5_byte_t *b)
@@ -771,7 +827,7 @@ file_t **checkmatch(filetree_t **root, filetree_t *checktree, file_t *file)
 
     cmpresult = md5cmp(file->crcpartial, checktree->file->crcpartial);
 
-    if (cmpresult == 0) {
+    if (cmpresult == 0 && !ISFLAG(flags, F_QUICKMATCH)) {
       if (checktree->file->crcsignature == NULL) {
         checktree->file->crcsignature = getcrcsignature(checktree->file->d_name, checktree->file->size);
         if (checktree->file->crcsignature == NULL)
@@ -1151,7 +1207,7 @@ void deletefiles(file_t *files, int prompt, FILE *tty, char *logfile)
       file2 = fopen(dupelist[firstpreserved]->d_name, "rb");
 
       if (file1 && file2)
-        ismatch = confirmmatch(file1, file2);
+        ismatch = ISFLAG(flags, F_QUICKMATCH) || confirmmatch(file1, file2);
       else
         ismatch = 0;
 
@@ -1463,6 +1519,11 @@ void help_text()
   printf("                         change time (BY='ctime'), or filename (BY='name')\n");
   printf(" -i --reverse            reverse order while sorting\n");
   printf(" -l --log=LOGFILE        log file deletion choices to LOGFILE\n");
+  printf(" -Q --quick              skip full-file hash and byte-for-byte confirmation;\n");
+  printf("                         match based on size and partial hash only (faster\n");
+  printf("                         but may report false positives)\n");
+  printf(" -Y --sample-points=N    number of page-aligned points to sample for partial\n");
+  printf("                         hash (minimum 3, default 5)\n");
   printf(" -v --version            display fdupes version\n");
   printf(" -h --help               display this help message\n\n");
 #ifndef HAVE_GETOPT_H
@@ -1549,6 +1610,8 @@ int main(int argc, char **argv) {
     { "reverse", 0, 0, 'i' },
     { "log", 1, 0, 'l' },
     { "deferconfirmation", 0, 0, 'D' },
+    { "quick", 0, 0, 'Q' },
+    { "sample-points", 1, 0, 'Y' },
     { "cache", 0, 0, 'c' },
     { 0, 0, 0, 0 }
   };
@@ -1563,7 +1626,7 @@ int main(int argc, char **argv) {
 
   oldargv = cloneargs(argc, argv);
 
-  while ((opt = GETOPT(argc, argv, "frRq1StsHG:L:nAdPvhNImMpo:il:Dcx:"
+  while ((opt = GETOPT(argc, argv, "frRq1StsHG:L:nAdPvhNImMpo:il:DQY:cx:"
 #ifdef HAVE_GETOPT_H
           , long_options, NULL
 #endif
@@ -1666,6 +1729,16 @@ int main(int argc, char **argv) {
       break;
     case 'D':
       SETFLAG(flags, F_DEFERCONFIRMATION);
+      break;
+    case 'Q':
+      SETFLAG(flags, F_QUICKMATCH);
+      break;
+    case 'Y':
+      sample_points = atoi(optarg);
+      if (sample_points < 3) {
+        errormsg("--sample-points must be at least 3\n");
+        exit(1);
+      }
       break;
     case 'c':
       SETFLAG(flags, F_CACHESIGNATURES);
@@ -1888,12 +1961,12 @@ int main(int argc, char **argv) {
 
       if (ISFLAG(flags, F_DELETEFILES) && ISFLAG(flags, F_IMMEDIATE))
       {
-          deletesuccessor(match, curfile, confirmmatch(file1, file2),
+          deletesuccessor(match, curfile, ISFLAG(flags, F_QUICKMATCH) || confirmmatch(file1, file2),
               ordertype == ORDER_MTIME ? sort_pairs_by_mtime :
               ordertype == ORDER_CTIME ? sort_pairs_by_ctime :
                                          sort_pairs_by_filename, loginfo );
       }
-      else if (ISFLAG(flags, F_DEFERCONFIRMATION) || ISFLAG(flags, F_QUICKSUMMARY) || confirmmatch(file1, file2))
+      else if (ISFLAG(flags, F_DEFERCONFIRMATION) || ISFLAG(flags, F_QUICKSUMMARY) || ISFLAG(flags, F_QUICKMATCH) || confirmmatch(file1, file2))
         registerpair(match, curfile,
             ordertype == ORDER_MTIME ? sort_pairs_by_mtime :
             ordertype == ORDER_CTIME ? sort_pairs_by_ctime :

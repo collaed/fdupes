@@ -780,7 +780,7 @@ int cmd_prune(struct filegroup *groups, int groupcount, wchar_t *commandargument
             file2 = fopen(firstnotdeleted->file->d_name, "rb");
 
             if (file1 && file2)
-              ismatch = confirmmatch(file1, file2);
+              ismatch = ISFLAG(flags, F_QUICKMATCH) || confirmmatch(file1, file2);
             else
               ismatch = 0;
 
